@@ -1,0 +1,27 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test ./...
+      - name: Round trip and encoder agreement on the committed corpus
+        run: go run ./cmd/bpe verify --vocab data/merges.txt --corpus data/corpus.txt
+      - name: Committed merge table is reproducible from the committed corpus
+        run: |
+          go run ./cmd/bpe train --corpus data/corpus.txt --merges 400 --out /tmp/fresh.txt
+          diff -u data/merges.txt /tmp/fresh.txt && echo "committed merge table matches a fresh train"
+      - name: Benchmark one pass over the corpus
+        run: go run ./cmd/bpe bench --vocab data/merges.txt --corpus data/corpus.txt --repeat 1
