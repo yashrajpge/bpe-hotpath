@@ -1,0 +1,110 @@
+package bpe
+
+import (
+	"math/rand"
+	"testing"
+)
+
+func trainedForTest(t *testing.T) *Vocab {
+	t.Helper()
+	corpus := append([]byte(sample), []byte(" of a good fortune, must be in want of a wife. the the the and and of of to to")...)
+	v := Train(corpus, 80)
+	if len(v.Merges) == 0 {
+		t.Fatal("training produced no merges")
+	}
+	return v
+}
+
+func TestTokenizerMatchesStatelessEncoder(t *testing.T) {
+	v := trainedForTest(t)
+	tok := NewTokenizer(v)
+	inputs := []string{sample, "of a good fortune", "zzzz", "", "a", "the the the", "café 東京 🌧"}
+	random := rand.New(rand.NewSource(11))
+	words := []string{"a", "the", "of", "fortune", "wife", "good", "want"}
+	for i := 0; i < 100; i++ {
+		line := ""
+		for j := 0; j < 1+random.Intn(10); j++ {
+			line += words[random.Intn(len(words))] + " "
+		}
+		inputs = append(inputs, line)
+	}
+	for _, input := range inputs {
+		want := v.EncodeHeap([]byte(input))
+		got := tok.Encode([]byte(input))
+		if !equal(want, got) {
+			t.Fatalf("reusable tokenizer disagrees on %q: %v vs %v", input, got, want)
+		}
+	}
+}
+
+func TestTokenizerReuseDoesNotLeakBetweenCalls(t *testing.T) {
+	v := trainedForTest(t)
+	tok := NewTokenizer(v)
+	long := make([]byte, 0, 512)
+	for i := 0; i < 64; i++ {
+		long = append(long, []byte("the good fortune ")...)
+	}
+	// A long call first, then a short one: the short result must not carry any
+	// state from the long one, which is what the dead flags and list links would
+	// leak if reset were wrong.
+	longWant := v.EncodeHeap(long)
+	if got := tok.Encode(long); !equal(got, longWant) {
+		t.Fatalf("long input differs from the stateless encoder")
+	}
+	short := []byte("the of")
+	if got, want := tok.Encode(short), v.EncodeHeap(short); !equal(got, want) {
+		t.Fatalf("short input after a long one differs: %v vs %v", got, want)
+	}
+	if got, want := tok.Encode(short), v.EncodeHeap(short); !equal(got, want) {
+		t.Fatalf("repeated short input differs: %v vs %v", got, want)
+	}
+}
+
+func TestTokenizerGrowsAndShrinks(t *testing.T) {
+	v := trainedForTest(t)
+	tok := NewTokenizer(v)
+	small := []byte("the of")
+	large := make([]byte, 4096)
+	for i := range large {
+		large[i] = "the of a good fortune"[i%len("the of a good fortune")]
+	}
+	for _, input := range [][]byte{small, large, small, large, nil, small} {
+		if got, want := tok.Encode(input), v.EncodeHeap(input); !equal(got, want) {
+			t.Fatalf("buffer growth changed the result for %d bytes: %v vs %v", len(input), got, want)
+		}
+	}
+}
+
+func TestTokenizerHandlesNilVocab(t *testing.T) {
+	var tok *Tokenizer
+	if got := tok.Encode([]byte("anything")); got != nil {
+		t.Fatalf("nil tokenizer returned %v", got)
+	}
+	empty := NewTokenizer(nil)
+	if got := empty.Encode([]byte("anything")); got != nil {
+		t.Fatalf("tokenizer without a vocabulary returned %v", got)
+	}
+	if empty.Vocab() != nil {
+		t.Fatal("tokenizer without a vocabulary reported one")
+	}
+}
+
+func TestTokenizerStopsAllocatingAfterWarmup(t *testing.T) {
+	v := trainedForTest(t)
+	tok := NewTokenizer(v)
+	input := []byte(sample)
+	tok.Encode(input) // warm the buffers
+	allocs := testing.AllocsPerRun(100, func() {
+		tok.Encode(input)
+	})
+	if allocs > 0 {
+		t.Fatalf("reusable tokenizer still allocates %.2f times per call", allocs)
+	}
+	stateless := testing.AllocsPerRun(10, func() {
+		v.EncodeHeap(input)
+	})
+	if stateless < 1 {
+		t.Fatalf("expected the stateless encoder to allocate, measured %.2f", stateless)
+	}
+	t.Logf("allocations per call: reusable %.2f, stateless %.2f", allocs, stateless)
+}
