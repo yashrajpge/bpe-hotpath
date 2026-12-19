@@ -41,6 +41,25 @@ Measured on one shared cloud box (Xeon 8375C, Go 1.26.6, linux/amd64). Absolute
 numbers move between machines; the ratio between the three encoders is the
 claim worth carrying.
 
+### One request at a time
+
+The stateless heap encoder creates scratch arrays for every line. For a worker
+that handles many requests, create one `bpe.NewTokenizer(vocab)` and call
+`tok.Encode(text)` repeatedly. It keeps scratch space for its largest input.
+Each returned slice belongs to the caller; later requests do not overwrite it.
+Use a separate tokenizer for each concurrent worker.
+
+Here is one run of the same `bench --repeat 3` command on Linux/amd64 (Ryzen 9
+270, Go 1.26.8, one pinned CPU, `GOMAXPROCS=1`). Each non-empty corpus line
+is one request. Throughput uses the whole corpus; latencies are in microseconds,
+grouped by input bytes. The percentile pass is separate from the throughput
+pass, with the tokenizer already warm.
+
+| encoder | MB/s | allocated MB/pass | 1–32 B p50/p95/p99 | 33–64 B p50/p95/p99 | 65+ B p50/p95/p99 |
+| --- | ---: | ---: | --- | --- | --- |
+| stateless heap | 7.8 | 25.7 | 2.46 / 5.35 / 9.23 | 6.78 / 10.04 / 16.25 | 8.57 / 11.93 / 21.09 |
+| reusable heap | 8.3 | 8.6 | 2.12 / 4.13 / 7.67 | 6.11 / 8.46 / 11.94 | 7.93 / 10.24 / 16.28 |
+
 ## Why a heap needs a correctness check
 
 The heap holds `(rank, position)` entries. A merge removes a node from the list,
@@ -124,11 +143,9 @@ distribution; a table trained on source code would compress differently.
   in front of this. That is not here.
 - No normalisation, no special tokens, no byte fallback policy beyond "every
   byte is already a token".
-- Single-threaded, one line at a time. The heap encoder allocates two int slices
-  and one heap per call; a serving path would reuse them, and that is the next
-  thing to measure rather than a claim made here.
-- The benchmark is a throughput measurement on one machine, not a latency
-  percentile study.
+- The benchmark is single-threaded. Its request latencies do not include network
+  time, queueing, inference or contention between workers. Allocated MB/pass
+  is cumulative allocation, not peak resident memory.
 
 ## Licence
 
