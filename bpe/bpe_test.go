@@ -1,6 +1,7 @@
 package bpe
 
 import (
+	"bytes"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -212,5 +213,31 @@ func TestHeapSkipsEntriesForRemovedNodes(t *testing.T) {
 		if !equal(naive, list) {
 			t.Fatalf("list disagrees with naive on %q: %v vs %v", input, list, naive)
 		}
+	}
+}
+
+func TestTokenizerMatchesCorpusAndKeepsReturnedIDs(t *testing.T) {
+	v, err := Load("../data/merges.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text, err := os.ReadFile("../data/corpus.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := NewTokenizer(v)
+	first := []byte("It is a truth universally acknowledged")
+	keep := tok.Encode(first)
+	want := v.EncodeHeap(first)
+	for n, line := range bytes.Split(text, []byte{'\n'}) {
+		if got := tok.Encode(line); !equal(got, v.EncodeHeap(line)) {
+			t.Fatalf("token IDs differ on line %d", n+1)
+		}
+	}
+	if !equal(keep, want) {
+		t.Fatal("a later request overwrote a returned token slice")
+	}
+	if tok.Encode(nil) != nil {
+		t.Fatal("expected nil for an empty request")
 	}
 }

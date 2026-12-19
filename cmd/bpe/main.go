@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -153,12 +154,24 @@ func runBench(args []string) error {
 	for _, line := range lines {
 		totalBytes += len(line)
 	}
-	names := []string{"naive", "list", "heap"}
+	encoders := []struct {
+		name string
+		fn   func([]byte) []int
+	}{
+		{"naive", vocab.EncodeNaive},
+		{"list", vocab.EncodeList},
+		{"heap", vocab.EncodeHeap},
+		{"reuse", bpe.NewTokenizer(vocab).Encode},
+	}
+	if *repeat < 1 {
+		return fmt.Errorf("repeat must be positive")
+	}
 	fmt.Printf("corpus %s: %d lines, %d bytes, %d merges in %s, %d passes\n\n",
 		*corpus, len(lines), totalBytes, len(vocab.Merges), *vocabPath, *repeat)
 	fmt.Printf("%-6s %10s %8s %10s %10s %10s %9s\n", "enc", "tokens", "vs ref", "wall ms", "MB/s", "Mtok/s", "alloc MB")
 	var references [][]int
-	for _, name := range names {
+	for _, enc := range encoders {
+		name := enc.name
 		var tokens int
 		var allocBytes uint64
 		var mem runtime.MemStats
@@ -169,10 +182,7 @@ func runBench(args []string) error {
 		for pass := 0; pass < *repeat; pass++ {
 			tokens = 0
 			for i, line := range lines {
-				ids, err := encodeWith(vocab, name, line)
-				if err != nil {
-					return err
-				}
+				ids := enc.fn(line)
 				tokens += len(ids)
 				if pass == 0 {
 					if references == nil {
@@ -199,6 +209,37 @@ func runBench(args []string) error {
 			name, tokens, same, float64(perRun.Microseconds())/1000.0,
 			float64(totalBytes)/secs/1e6, float64(tokens)/secs/1e6,
 			float64(allocBytes)/float64(*repeat)/1e6)
+	}
+	// Time requests separately so the per-request clock and sorting are not
+	// part of the throughput or allocation measurements above.
+	fmt.Println("\nrequest latency (one non-empty corpus line per call)")
+	fmt.Printf("%-6s %10s %8s %10s %10s %10s\n", "enc", "bytes", "samples", "p50", "p95", "p99")
+	for _, enc := range encoders {
+		if enc.name != "heap" && enc.name != "reuse" {
+			continue
+		}
+		var samples [3][]time.Duration
+		for pass := 0; pass < *repeat; pass++ {
+			for _, line := range lines {
+				bucket := 0
+				if len(line) > 64 {
+					bucket = 2
+				} else if len(line) > 32 {
+					bucket = 1
+				}
+				start := time.Now()
+				enc.fn(line)
+				samples[bucket] = append(samples[bucket], time.Since(start))
+			}
+		}
+		for i, values := range samples {
+			if len(values) == 0 {
+				continue
+			}
+			sort.Slice(values, func(i, j int) bool { return values[i] < values[j] })
+			p := func(percent int) time.Duration { return values[(int64(len(values))*int64(percent)+99)/100-1] }
+			fmt.Printf("%-6s %10s %8d %10s %10s %10s\n", enc.name, [3]string{"1-32", "33-64", "65+"}[i], len(values), p(50), p(95), p(99))
+		}
 	}
 	return nil
 }

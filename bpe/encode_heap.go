@@ -39,6 +39,47 @@ func (v *Vocab) EncodeHeap(text []byte) []int {
 	prev := make([]int, n)
 	next := make([]int, n)
 	dead := make([]bool, n)
+	h := make(itemHeap, 0, n)
+	return v.mergeHeap(ids, prev, next, dead, &h)
+}
+
+// Tokenizer reuses scratch space between requests to the same vocabulary.
+// A Tokenizer is for one goroutine at a time; returned token IDs are caller-owned.
+type Tokenizer struct {
+	vocab           *Vocab
+	ids, prev, next []int
+	dead            []bool
+	h               itemHeap
+}
+
+// NewTokenizer creates a sequential encoder for v.
+func NewTokenizer(v *Vocab) *Tokenizer { return &Tokenizer{vocab: v} }
+
+// Encode applies the same merges as EncodeHeap, retaining scratch space for the
+// largest input seen so far. Empty input returns nil.
+func (t *Tokenizer) Encode(text []byte) []int {
+	n := len(text)
+	if n == 0 {
+		return nil
+	}
+	if cap(t.ids) < n {
+		t.ids, t.prev, t.next = make([]int, n), make([]int, n), make([]int, n)
+		t.dead = make([]bool, n)
+		if cap(t.h) < n {
+			t.h = make(itemHeap, 0, n)
+		}
+	}
+	ids, dead := t.ids[:n], t.dead[:n]
+	for i, b := range text {
+		ids[i] = int(b)
+	}
+	clear(dead)
+	t.h = t.h[:0]
+	return t.vocab.mergeHeap(ids, t.prev[:n], t.next[:n], dead, &t.h)
+}
+
+func (v *Vocab) mergeHeap(ids, prev, next []int, dead []bool, h *itemHeap) []int {
+	n := len(ids)
 	for i := 0; i < n; i++ {
 		prev[i] = i - 1
 		next[i] = i + 1
@@ -46,25 +87,24 @@ func (v *Vocab) EncodeHeap(text []byte) []int {
 	next[n-1] = -1
 	head := 0
 
-	h := make(itemHeap, 0, n)
 	for i := 0; i+1 < n; i++ {
 		if r, ok := v.rank[Pair{Left: ids[i], Right: ids[i+1]}]; ok {
-			h = append(h, item{rank: r, pos: i})
+			*h = append(*h, item{rank: r, pos: i})
 		}
 	}
-	heap.Init(&h)
+	heap.Init(h)
 
 	push := func(pos int) {
 		if pos < 0 || next[pos] < 0 {
 			return
 		}
 		if r, ok := v.rank[Pair{Left: ids[pos], Right: ids[next[pos]]}]; ok {
-			heap.Push(&h, item{rank: r, pos: pos})
+			heap.Push(h, item{rank: r, pos: pos})
 		}
 	}
 
 	for h.Len() > 0 {
-		it := heap.Pop(&h).(item)
+		it := heap.Pop(h).(item)
 		if it.pos < 0 || dead[it.pos] || next[it.pos] < 0 {
 			continue
 		}
