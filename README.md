@@ -18,19 +18,11 @@ Corpus: 397,275 bytes over 6,354 lines, 400 merges, 209,868 tokens per pass.
 
 | encoder | wall ms/pass | MB/s | Mtok/s | alloc MB/pass |
 | --- | --- | --- | --- | --- |
-| naive (rescan a slice) | 240.6 | 1.7 | 0.872 | 71.6 |
-| list (linked list, full rescan per merge) | 221.7 | 1.8 | 0.947 | 9.9 |
-| heap (linked list plus a min-heap of pairs) | **56.9** | **7.0** | **3.686** | 25.7 |
+| naive (rescan a slice) | 237.6 | 1.7 | 0.883 | 71.6 |
+| list (linked list, full rescan per merge) | 225.6 | 1.8 | 0.930 | 9.9 |
+| heap (linked list plus a min-heap of pairs) | **47.4** | **8.4** | **4.428** | 23.7 |
 
-Go's own harness agrees, `go test ./bpe -bench . -benchtime 200x`:
-
-```
-BenchmarkEncodeNaive       200   250937437 ns/op   1.62 MB/s
-BenchmarkEncodeList        200   227395880 ns/op   1.78 MB/s
-BenchmarkEncodeHeap        200    58063612 ns/op   6.98 MB/s
-```
-
-The heap version is 4.3x the naive one and 3.9x the linked-list one on this
+The heap version is 5.0x the naive one and 4.8x the linked-list one on this
 corpus. The interesting part is where the speed comes from. Splicing a merge
 into a linked list removes only 8% of the time, because the cost is in choosing
 which pair to merge next, not in doing the merge. Replacing the rescan with a
@@ -40,6 +32,51 @@ keeps one entry per candidate pair instead of reusing one array.
 Measured on one shared cloud box (Xeon 8375C, Go 1.26.6, linux/amd64). Absolute
 numbers move between machines; the ratio between the three encoders is the
 claim worth carrying.
+
+## Latency per request
+
+Throughput over a whole corpus is the wrong number for a serving path. One
+request is a few hundred bytes, and what a caller feels is the distribution of
+per-call times, including the allocations the runtime charges to that call.
+
+```
+go run ./cmd/bpe latency --vocab data/merges.txt --corpus data/corpus.txt --samples 2000
+```
+
+2,000 requests per size, each a fixed-size slice drawn from the corpus, both
+encoders checked to agree before either is timed:
+
+| request | encoder | p50 us | p95 us | p99 us | allocs/call | bytes/call |
+| --- | --- | --- | --- | --- | --- | --- |
+| 32 B | stateless | 3.14 | 4.12 | 6.27 | 14.8 | 1,781 |
+| 32 B | reusable | **2.58** | **3.15** | **3.61** | **0** | **0** |
+| 128 B | stateless | 13.53 | 18.46 | 27.04 | 18.8 | 7,141 |
+| 128 B | reusable | **11.62** | **13.02** | **16.29** | **0** | **0** |
+| 512 B | stateless | 60.01 | 72.83 | 117.83 | 22.9 | 28,870 |
+| 512 B | reusable | **52.87** | **58.02** | **61.42** | **0** | **0** |
+
+`bpe.Tokenizer` holds the five working slices across calls, so after one warm-up
+request it allocates nothing. The p50 gain is 12-18%; the p99 gain is 40-48%,
+because the stateless path's allocations are what the collector interrupts it
+for. Go's harness agrees:
+
+```
+BenchmarkStateless128    2000   13863 ns/op    7107 B/op   18 allocs/op
+BenchmarkReusable128     2000   11855 ns/op       4 B/op    0 allocs/op
+BenchmarkStateless512    2000   61983 ns/op   28942 B/op   22 allocs/op
+BenchmarkReusable512     2000   53018 ns/op      18 B/op    0 allocs/op
+```
+
+The contract that comes with it: the ids `Encode` returns alias the tokenizer's
+own buffers, so they are only valid until the next call. Copy them if they have
+to outlive it, or keep one tokenizer per goroutine.
+
+Two things fell out of this that are worth naming. The candidate heap used to be
+`container/heap`, which takes and returns `any`, so every `Push` boxed the item
+and allocated: 221 allocations per call, which was most of what the stateless
+path spent. Replacing it with a typed sift-up/sift-down pair removed those, and
+the stateless encoder got 20% faster as a side effect (58.1 to 47.4 ms per corpus
+pass). The reusable path then had nothing left to remove.
 
 ## Why a heap needs a correctness check
 
@@ -124,9 +161,11 @@ distribution; a table trained on source code would compress differently.
   in front of this. That is not here.
 - No normalisation, no special tokens, no byte fallback policy beyond "every
   byte is already a token".
-- Single-threaded, one line at a time. The heap encoder allocates two int slices
-  and one heap per call; a serving path would reuse them, and that is the next
-  thing to measure rather than a claim made here.
+- Single-threaded. The latency numbers are one goroutine with no contention; GC
+  pressure under many concurrent requests is not measured here.
+- `Tokenizer` grows its buffers to the input length and never shrinks them, so a
+  single very large input sets the memory a tokenizer holds for the rest of its
+  life.
 - The benchmark is a throughput measurement on one machine, not a latency
   percentile study.
 
