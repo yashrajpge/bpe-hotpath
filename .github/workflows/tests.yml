@@ -23,5 +23,7 @@ jobs:
         run: |
           go run ./cmd/bpe train --corpus data/corpus.txt --merges 400 --out /tmp/fresh.txt
           diff -u data/merges.txt /tmp/fresh.txt && echo "committed merge table matches a fresh train"
+      - name: Latency per request
+        run: go run ./cmd/bpe latency --vocab data/merges.txt --corpus data/corpus.txt --samples 500
       - name: Benchmark one pass over the corpus
         run: go run ./cmd/bpe bench --vocab data/merges.txt --corpus data/corpus.txt --repeat 1
