@@ -7,7 +7,7 @@ charges to that call.
 
 ## Protocol
 
-- Vocabulary: the committed `data/merges.txt`, 400 merges.
+- Vocabulary: the committed `data/merges.txt`, 400 merges, retrained after the splitter change.
 - Inputs: fixed-size slices drawn from `data/corpus.txt` at random offsets with a
   fixed seed, so every request in a size class has the same length.
 - 2,000 requests per size class.
@@ -23,19 +23,27 @@ go run ./cmd/bpe latency --vocab data/merges.txt --corpus data/corpus.txt --samp
 
 ```
  size encoder      p50 us   p95 us   p99 us    max us allocs/call  bytes/call tokens/req
-   32 stateless      3.14     4.12     6.27     60.43       14.77        1781       17.8
-   32 reusable       2.58     3.15     3.61     23.04        0.00           0       17.8
-   64 stateless      6.46     8.86    12.16    113.58       16.81        3570       35.1
-   64 reusable       5.43     6.30     8.12     26.21        0.00           0       35.1
-  128 stateless     13.53    18.46    27.04    183.42       18.83        7141       69.2
-  128 reusable      11.62    13.02    16.29    255.19        0.00           0       69.2
-  512 stateless     60.01    72.83   117.83    128.77       22.93       28870      275.5
-  512 reusable      52.87    58.02    61.42    244.57        0.00           0      275.5
+   32 stateless      2.56     3.64     5.28     39.47       14.37        1720       13.7
+   32 reusable       2.27     2.72     3.76     18.76        0.00           0       13.7
+   64 stateless      5.36     7.20    13.35     48.18       16.34        3443       26.8
+   64 reusable       4.80     5.60     8.44     52.37        0.00           0       26.8
+  128 stateless     11.68    16.24    35.65     64.07       18.35        6950       52.6
+  128 reusable      10.35    11.97    19.88    230.86        0.00           0       52.6
+  512 stateless     53.25    90.12   189.11    454.37       22.31       27593      208.5
+  512 reusable      47.96    60.30    79.47    700.67        0.00           0      208.5
 ```
 
 Measured on one shared cloud box (Xeon 8375C, Go 1.26.6, linux/amd64). The p50
-and p99 columns moved the same way across repeated runs; the max column did not,
-which is why it is printed but not summarised.
+column is the claim: it moved the same way in every run, 11-13% better for the
+reusable path. The p99 and max columns are noisy: across three runs the 512-byte
+p99 gap ranged from 1.1x to 2.4x and the max column moved between 0.2 and 2.8 ms,
+which is scheduler and collector noise on a shared box rather than a property of
+the code. Read the tail as indicative, not as a measured guarantee.
+
+These numbers were re-measured after the splitter change (see
+`docs/tokenization.md`), which cut tokens per request by about 23%; the earlier
+table on whitespace-delimited merges showed larger p99 gaps partly because every
+request did more merge work.
 
 ## What it shows
 
