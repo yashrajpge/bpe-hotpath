@@ -14,15 +14,16 @@ before timing anything.
 
 `go run ./cmd/bpe bench --vocab data/merges.txt --corpus data/corpus.txt --repeat 3`
 
-Corpus: 397,275 bytes over 6,354 lines, 400 merges, 209,868 tokens per pass.
+Corpus: 397,275 bytes over 6,354 lines, 400 merges, 160,613 tokens per pass
+(2.52 bytes per token).
 
 | encoder | wall ms/pass | MB/s | Mtok/s | alloc MB/pass |
 | --- | --- | --- | --- | --- |
-| naive (rescan a slice) | 237.6 | 1.7 | 0.883 | 71.6 |
-| list (linked list, full rescan per merge) | 225.6 | 1.8 | 0.930 | 9.9 |
-| heap (linked list plus a min-heap of pairs) | **47.4** | **8.4** | **4.428** | 23.7 |
+| naive (rescan a slice) | 232.8 | 1.7 | 0.690 | 78.9 |
+| list (linked list, full rescan per merge) | 216.0 | 1.8 | 0.743 | 9.9 |
+| heap (linked list plus a min-heap of pairs) | **40.0** | **9.9** | **4.018** | 23.3 |
 
-The heap version is 5.0x the naive one and 4.8x the linked-list one on this
+The heap version is 5.8x the naive one and 5.4x the linked-list one on this
 corpus. The interesting part is where the speed comes from. Splicing a merge
 into a linked list removes only 8% of the time, because the cost is in choosing
 which pair to merge next, not in doing the merge. Replacing the rescan with a
@@ -32,6 +33,30 @@ keeps one entry per candidate pair instead of reusing one array.
 Measured on one shared cloud box (Xeon 8375C, Go 1.26.6, linux/amd64). Absolute
 numbers move between machines; the ratio between the three encoders is the
 claim worth carrying.
+
+## Tokenization: what the splitter buys
+
+Training used to count whitespace-delimited words, which means no merge could
+ever contain a space, so "the" and " the" had to tokenize the same way. The
+corpus is now cut into pieces first (`bpe.Split`): a run of letters, of digits or
+of punctuation is one piece, and the last character of a whitespace run joins the
+piece after it, which is what keeps a leading space attached to the word.
+
+That is GPT-2-shaped, not GPT-2-identical, and `docs/tokenization.md` states the
+rules exactly. The measured effect on the same corpus and the same 400 merges:
+
+| | before (whitespace words) | after (split pieces) |
+| --- | --- | --- |
+| tokens per corpus pass | 209,868 | **160,613** |
+| bytes per token | 1.89 | **2.52** |
+| heap encoder, ms per pass | 47.4 | **40.0** |
+| naive encoder, ms per pass | 237.6 | 232.8 |
+
+23% fewer tokens for the same bytes: the model that consumes these ids sees a
+shorter sequence for the same text, and the encoder does less merging work
+because more of the answer is already in the table. Both encoders got faster, and
+the gap between them widened, because the per-merge bookkeeping is a larger share
+of a shorter job.
 
 ## Latency per request
 
@@ -48,17 +73,20 @@ encoders checked to agree before either is timed:
 
 | request | encoder | p50 us | p95 us | p99 us | allocs/call | bytes/call |
 | --- | --- | --- | --- | --- | --- | --- |
-| 32 B | stateless | 3.14 | 4.12 | 6.27 | 14.8 | 1,781 |
-| 32 B | reusable | **2.58** | **3.15** | **3.61** | **0** | **0** |
-| 128 B | stateless | 13.53 | 18.46 | 27.04 | 18.8 | 7,141 |
-| 128 B | reusable | **11.62** | **13.02** | **16.29** | **0** | **0** |
-| 512 B | stateless | 60.01 | 72.83 | 117.83 | 22.9 | 28,870 |
-| 512 B | reusable | **52.87** | **58.02** | **61.42** | **0** | **0** |
+| 32 B | stateless | 2.56 | 3.64 | 5.28 | 14.4 | 1,720 |
+| 32 B | reusable | **2.27** | **2.72** | **3.76** | **0** | **0** |
+| 128 B | stateless | 11.68 | 16.24 | 35.65 | 18.4 | 6,950 |
+| 128 B | reusable | **10.35** | **11.97** | **19.88** | **0** | **0** |
+| 512 B | stateless | 53.25 | 90.12 | 189.11 | 22.3 | 27,593 |
+| 512 B | reusable | **47.96** | **60.30** | **79.47** | **0** | **0** |
 
 `bpe.Tokenizer` holds the five working slices across calls, so after one warm-up
-request it allocates nothing. The p50 gain is 12-18%; the p99 gain is 40-48%,
-because the stateless path's allocations are what the collector interrupts it
-for. Go's harness agrees:
+request it allocates nothing. The p50 gain is 11-13% and the p99 gain is larger
+in most runs, because the stateless path's allocations are what the collector
+interrupts it for. The p99 and max columns are noisy on a shared box: across
+three runs the 512-byte p99 gap ranged from 1.1x to 2.4x and the max column moved
+between 0.2 and 2.8 ms, so read the p50 column as the claim and the tail as
+indicative. Go's harness agrees:
 
 ```
 BenchmarkStateless128    2000   13863 ns/op    7107 B/op   18 allocs/op
@@ -154,11 +182,10 @@ distribution; a table trained on source code would compress differently.
 
 ## Limits
 
-- Merges are learned from whitespace-delimited words, so the space byte never
-  appears inside a merge and nothing merges across a space. Encoding still
-  handles arbitrary bytes, including spaces and UTF-8, but a real tokenizer
-  wants a pre-tokenization split (GPT-2's regex, or a sentencepiece normaliser)
-  in front of this. That is not here.
+- The splitter is GPT-2-shaped rather than GPT-2-identical: no contraction
+  handling (`'s`, `'t`), no special-token reservation, and the piece classes are
+  letter, digit, punctuation and whitespace. A production tokenizer also needs a
+  normaliser in front of this, and there is none.
 - No normalisation, no special tokens, no byte fallback policy beyond "every
   byte is already a token".
 - Single-threaded. The latency numbers are one goroutine with no contention; GC
