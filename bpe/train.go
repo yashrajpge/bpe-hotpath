@@ -1,18 +1,16 @@
 package bpe
 
-import "strings"
-
 // Train learns numMerges merges from a corpus.
 //
-// Words are whitespace-delimited, so the space byte never enters a merge and
-// the learned table is a word-internal tokenizer. Ties are broken by the lowest
-// pair id, which makes training reproducible: the same corpus and merge count
-// always produce the same table, in the same order.
+// The corpus is cut into pieces by Split, not by whitespace, so a merge can
+// contain a space and " the" can be a different token from "the". Ties are
+// broken by the lowest pair id, which makes training reproducible: the same
+// corpus and merge count always produce the same table, in the same order.
 func Train(corpus []byte, numMerges int) *Vocab {
 	v := NewVocab()
-	counts := make(map[string]int, 4096)
-	for _, word := range strings.Fields(string(corpus)) {
-		counts[word]++
+	counts := make(map[string]int, 65536)
+	for _, piece := range Split(corpus) {
+		counts[string(piece)]++
 	}
 	type wordFreq struct {
 		ids  []int
