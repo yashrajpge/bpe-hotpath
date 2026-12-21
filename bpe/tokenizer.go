@@ -189,6 +189,15 @@ func NewTokenizer(v *Vocab) *Tokenizer {
 	return &Tokenizer{vocab: v}
 }
 
+// Clone returns a second tokenizer on the same vocabulary with its own buffers,
+// which is what a worker pool wants: one per goroutine, no sharing.
+func (t *Tokenizer) Clone() *Tokenizer {
+	if t == nil {
+		return nil
+	}
+	return &Tokenizer{vocab: t.vocab}
+}
+
 // Vocab returns the vocabulary the tokenizer applies.
 func (t *Tokenizer) Vocab() *Vocab {
 	if t == nil {
