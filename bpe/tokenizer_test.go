@@ -108,3 +108,36 @@ func TestTokenizerStopsAllocatingAfterWarmup(t *testing.T) {
 	}
 	t.Logf("allocations per call: reusable %.2f, stateless %.2f", allocs, stateless)
 }
+
+func TestCloneHasItsOwnBuffers(t *testing.T) {
+	v := trainedForTest(t)
+	first := NewTokenizer(v)
+	second := first.Clone()
+	if second == nil || second.Vocab() != v {
+		t.Fatal("clone should share the vocabulary")
+	}
+	if first == second {
+		t.Fatal("clone should not be the same tokenizer")
+	}
+	a := []byte("the good fortune of a wife")
+	b := []byte("a completely different request with other words")
+	wantA := v.EncodeHeap(a)
+	wantB := v.EncodeHeap(b)
+	if got := first.Encode(a); !equal(got, wantA) {
+		t.Fatal("first tokenizer disagrees before interleaving")
+	}
+	if got := second.Encode(b); !equal(got, wantB) {
+		t.Fatal("clone disagrees on its first call")
+	}
+	// Interleave: the two tokenizers must not share state.
+	if got := first.Encode(a); !equal(got, wantA) {
+		t.Fatal("first tokenizer was disturbed by the clone")
+	}
+	if got := second.Encode(b); !equal(got, wantB) {
+		t.Fatal("clone was disturbed by the first tokenizer")
+	}
+	var nilTok *Tokenizer
+	if nilTok.Clone() != nil {
+		t.Fatal("cloning a nil tokenizer should give nil")
+	}
+}
