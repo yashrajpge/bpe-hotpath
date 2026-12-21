@@ -71,22 +71,26 @@ go run ./cmd/bpe latency --vocab data/merges.txt --corpus data/corpus.txt --samp
 2,000 requests per size, each a fixed-size slice drawn from the corpus, both
 encoders checked to agree before either is timed:
 
-| request | encoder | p50 us | p95 us | p99 us | allocs/call | bytes/call |
-| --- | --- | --- | --- | --- | --- | --- |
-| 32 B | stateless | 2.56 | 3.64 | 5.28 | 14.4 | 1,720 |
-| 32 B | reusable | **2.27** | **2.72** | **3.76** | **0** | **0** |
-| 128 B | stateless | 11.68 | 16.24 | 35.65 | 18.4 | 6,950 |
-| 128 B | reusable | **10.35** | **11.97** | **19.88** | **0** | **0** |
-| 512 B | stateless | 53.25 | 90.12 | 189.11 | 22.3 | 27,593 |
-| 512 B | reusable | **47.96** | **60.30** | **79.47** | **0** | **0** |
+| request | encoder | p50 us | p99 us | req/s | allocs/call |
+| --- | --- | --- | --- | --- | --- |
+| 32 B | stateless | 3.63 | 8.94 | 247,853 | 14.4 |
+| 32 B | reusable | **2.99** | **8.36** | **306,464** | **0.01** |
+| 128 B | stateless | 15.34 | 53.65 | 59,714 | 18.3 |
+| 128 B | reusable | **13.37** | **21.21** | **72,417** | **0.01** |
+| 512 B | stateless | 70.87 | 153.47 | 13,132 | 22.3 |
+| 512 B | reusable | **61.49** | **88.09** | **15,989** | **0.01** |
 
 `bpe.Tokenizer` holds the five working slices across calls, so after one warm-up
-request it allocates nothing. The p50 gain is 11-13% and the p99 gain is larger
-in most runs, because the stateless path's allocations are what the collector
-interrupts it for. The p99 and max columns are noisy on a shared box: across
-three runs the 512-byte p99 gap ranged from 1.1x to 2.4x and the max column moved
-between 0.2 and 2.8 ms, so read the p50 column as the claim and the tail as
-indicative. Go's harness agrees:
+request it allocates nothing: 0.01 allocations per call against 14-22 for the
+stateless path. p50 improves 13-18% and throughput with it. The p99 column is
+noisier than p50 on a shared box, so read p50 and the allocation count as the
+claims and the tail as indicative.
+
+`--mix` cycles several request sizes and `--goroutines N` runs N workers with one
+tokenizer each. This box has a single CPU, so the four-worker rows measure
+contention rather than scaling (throughput +4%, p50 unchanged); a multi-core run
+is still owed and `docs/latency.md` says so instead of quoting a number that
+would only measure the scheduler. Go's harness agrees:
 
 ```
 BenchmarkStateless128    2000   13863 ns/op    7107 B/op   18 allocs/op
