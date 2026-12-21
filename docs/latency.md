@@ -22,35 +22,26 @@ go run ./cmd/bpe latency --vocab data/merges.txt --corpus data/corpus.txt --samp
 ```
 
 ```
- size encoder      p50 us   p95 us   p99 us    max us allocs/call  bytes/call tokens/req
-   32 stateless      2.56     3.64     5.28     39.47       14.37        1720       13.7
-   32 reusable       2.27     2.72     3.76     18.76        0.00           0       13.7
-   64 stateless      5.36     7.20    13.35     48.18       16.34        3443       26.8
-   64 reusable       4.80     5.60     8.44     52.37        0.00           0       26.8
-  128 stateless     11.68    16.24    35.65     64.07       18.35        6950       52.6
-  128 reusable      10.35    11.97    19.88    230.86        0.00           0       52.6
-  512 stateless     53.25    90.12   189.11    454.37       22.31       27593      208.5
-  512 reusable      47.96    60.30    79.47    700.67        0.00           0      208.5
+req    encoder     work   p50 us   p95 us   p99 us      req/s allocs/req bytes/req
+32     stateless      1     3.63     5.92     8.94     247853      14.36      1713
+64     stateless      1     7.36    10.87    16.99     123805      16.38      3480
+128    stateless      1    15.34    20.89    53.65      59714      18.34      6932
+512    stateless      1    70.87   110.94   153.47      13132      22.30     27509
+32     reusable       1     2.99     3.84     8.36     306464       0.01         1
+64     reusable       1     6.35     9.03    13.13     147991       0.01         2
+128    reusable       1    13.37    17.13    21.21      72417       0.01         5
+512    reusable       1    61.49    69.17    88.09      15989       0.01        17
 ```
 
-Measured on one shared cloud box (Xeon 8375C, Go 1.26.6, linux/amd64). The p50
-column is the claim: it moved the same way in every run, 11-13% better for the
-reusable path. The p99 and max columns are noisy: across three runs the 512-byte
-p99 gap ranged from 1.1x to 2.4x and the max column moved between 0.2 and 2.8 ms,
-which is scheduler and collector noise on a shared box rather than a property of
-the code. Read the tail as indicative, not as a measured guarantee.
-
-These numbers were re-measured after the splitter change (see
-`docs/tokenization.md`), which cut tokens per request by about 23%; the earlier
-table on whitespace-delimited merges showed larger p99 gaps partly because every
-request did more merge work.
+The `0.01` in the allocation column is the one-time buffer allocation on the
+first call, amortised over the run.
 
 ## What it shows
 
 `bpe.Tokenizer` holds the five working slices (ids, prev, next, dead, candidate
 heap) across calls. After one warm-up request it allocates nothing, so a request
-costs no garbage. p50 improves by 12-18%. p99 improves by 40-48%, because the
-stateless path's allocations are what the collector interrupts it for.
+costs no garbage. p50 improves by 13-18% at every size in this run, and the
+throughput column moves with it: 306k requests a second against 248k at 32 bytes.
 
 Go's own harness, `go test ./bpe -bench 'Reusable|Stateless' -benchtime 2000x`:
 
@@ -60,6 +51,37 @@ BenchmarkReusable128     2000   11855 ns/op       4 B/op    0 allocs/op
 BenchmarkStateless512    2000   61983 ns/op   28942 B/op   22 allocs/op
 BenchmarkReusable512     2000   53018 ns/op      18 B/op    0 allocs/op
 ```
+
+## Mixed requests and more than one worker
+
+Two flags exist because a single size class and a single goroutine are not what a
+server sees.
+
+```
+go run ./cmd/bpe latency --vocab data/merges.txt --corpus data/corpus.txt \
+  --mix 32,128,512 --samples 9000 --goroutines 4
+```
+
+```
+req    encoder     work   p50 us   p95 us   p99 us      req/s allocs/req bytes/req
+mix    stateless      1    15.91    82.86   144.30      29580      18.34     12084
+mix    stateless      4    15.83    79.98   130.03      30823      18.34     12085
+mix    reusable       1    13.58    66.01    87.69      36003       0.00         5
+mix    reusable       4    13.52    64.58    79.78      37701       0.02        17
+```
+
+`--mix` cycles the request sizes instead of running one size class at a time, so
+p50 reflects a request distribution. `--goroutines N` runs N workers with one
+tokenizer each (`Tokenizer.Clone` gives each its own buffers; the vocabulary is
+shared and read-only).
+
+What this box can and cannot show: it has **one CPU**, so four goroutines timeshare
+a single core. Throughput rises 4% and p50 does not move, which is what
+contention without parallelism looks like. It is not evidence that the tokenizer
+fails to scale, and it is not evidence that it does. Running `--goroutines 16` here
+would measure the scheduler, so the tool supports it and this file does not quote
+it. A multi-core run is the measurement still owed, and it is tracked in the
+repo's issues.
 
 ## Where the allocations were
 
@@ -80,7 +102,8 @@ the next call. Copy them if they have to outlive it. One tokenizer per goroutine
 
 ## Not measured
 
-- Concurrency. These are single-goroutine numbers with no contention.
+- Real parallelism. This box has one CPU; the concurrency rows measure contention,
+  not scaling.
 - GC pressure with many tokenizers alive at once.
 - Real request mixes: these are corpus slices of a fixed length, not the mixture
   of short queries and long documents a service actually sees.
