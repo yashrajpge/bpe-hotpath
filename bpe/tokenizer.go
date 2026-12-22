@@ -174,6 +174,17 @@ func (v *Vocab) encodeInto(b *buffers, text []byte) []int {
 	return b.out
 }
 
+// MaxRetained is the largest input, in bytes, whose working buffers a
+// Tokenizer keeps between calls. A longer input is encoded through a scratch
+// buffer that is dropped when the call returns, so one large document cannot
+// raise the memory a pooled tokenizer holds for the rest of its life.
+//
+// 64 KiB of input needs about 1.3 MB of scratch (an int and a bool per byte
+// plus the heap), which is the size of a large document rather than of a
+// pathological one. Raise it if the serving mix is long documents; lower it if a
+// thousand tokenizers are alive at once.
+const MaxRetained = 64 << 10
+
 // Tokenizer applies merges using buffers it owns and reuses across calls.
 //
 // It is the serving-path shape: create one per goroutine, call Encode for every
@@ -206,11 +217,29 @@ func (t *Tokenizer) Vocab() *Vocab {
 	return t.vocab
 }
 
-// Encode returns the token ids for text, reusing the tokenizer's buffers. The
-// result is only valid until the next call on the same tokenizer.
+// Encode returns the token ids for text, reusing the tokenizer's buffers.
+//
+// For an input of at most MaxRetained bytes the result is only valid until the
+// next call on the same tokenizer. A longer input is encoded through a scratch
+// buffer and the result owns its own array, so it stays valid, but it costs an
+// allocation and the tokenizer keeps nothing afterwards.
 func (t *Tokenizer) Encode(text []byte) []int {
 	if t == nil || t.vocab == nil {
 		return nil
 	}
+	if len(text) > MaxRetained {
+		var scratch buffers
+		return t.vocab.encodeInto(&scratch, text)
+	}
 	return t.vocab.encodeInto(&t.buf, text)
+}
+
+// Retained reports the capacity, in elements, of each working buffer the
+// tokenizer is holding between calls. A server that pools tokenizers can print
+// this to see what the pool costs; it is never more than MaxRetained.
+func (t *Tokenizer) Retained() int {
+	if t == nil {
+		return 0
+	}
+	return cap(t.buf.ids)
 }
