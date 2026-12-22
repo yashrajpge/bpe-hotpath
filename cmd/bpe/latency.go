@@ -76,10 +76,13 @@ func runLatency(args []string) error {
 
 	// Every encoder has to agree on every request before any of them is timed.
 	checker := bpe.NewTokenizer(vocab)
-	total := 0
+	total, largest := 0, 0
 	for _, s := range sets {
 		for i, input := range s.inputs {
 			total += len(input)
+			if len(input) > largest {
+				largest = len(input)
+			}
 			want := vocab.EncodeHeap(input)
 			if !sameIDs(want, checker.Encode(input)) {
 				return fmt.Errorf("encoders disagree on request %d of set %s", i, s.label)
@@ -93,6 +96,8 @@ func runLatency(args []string) error {
 	}
 	fmt.Printf("latency over %d bytes of requests (%d per size class), workers %v, inputs from %s with seed %d\n\n",
 		total, *samples, workers, *corpusPath, *seed)
+	fmt.Printf("largest request %d bytes; a reusable tokenizer holds %d of at most %d elements (%d bytes) after it\n\n",
+		largest, checker.Retained(), bpe.MaxRetained, bpe.MaxRetained)
 	fmt.Printf("%-6s %-10s %5s %8s %8s %8s %10s %10s %9s\n",
 		"req", "encoder", "work", "p50 us", "p95 us", "p99 us", "req/s", "allocs/req", "bytes/req")
 
