@@ -141,3 +141,58 @@ func TestCloneHasItsOwnBuffers(t *testing.T) {
 		t.Fatal("cloning a nil tokenizer should give nil")
 	}
 }
+
+func TestLargeInputDoesNotRaiseRetainedBuffers(t *testing.T) {
+	v := trainedForTest(t)
+	tok := NewTokenizer(v)
+	small := []byte("of a good fortune, must be in want of a wife")
+
+	tok.Encode(small)
+	before := tok.Retained()
+	if before == 0 {
+		t.Fatal("a small input should leave the tokenizer holding its buffers")
+	}
+
+	big := make([]byte, MaxRetained*4)
+	for i := range big {
+		big[i] = sample[i%len(sample)]
+	}
+	want := v.EncodeHeap(big)
+	got := tok.Encode(big)
+	if !equal(want, got) {
+		t.Fatalf("oversized input encoded wrongly: %d tokens, want %d", len(got), len(want))
+	}
+
+	if after := tok.Retained(); after > MaxRetained {
+		t.Fatalf("retained capacity rose to %d after a %d-byte input, cap is %d", after, len(big), MaxRetained)
+	} else if after != before {
+		t.Fatalf("retained capacity changed from %d to %d after an oversized input", before, after)
+	}
+
+	// The oversized result owns its array, so a later call must not disturb it.
+	wantSmall := v.EncodeHeap(small)
+	if out := tok.Encode(small); !equal(out, wantSmall) {
+		t.Fatal("small input after an oversized one disagrees with the heap encoder")
+	}
+	if !equal(got, want) {
+		t.Fatal("the oversized result changed when the tokenizer was reused")
+	}
+	if tok.Retained() != before {
+		t.Fatalf("retained capacity moved to %d after reuse", tok.Retained())
+	}
+}
+
+func TestRetainedStaysUnderCapAcrossSizes(t *testing.T) {
+	v := trainedForTest(t)
+	tok := NewTokenizer(v)
+	for _, n := range []int{0, 1, 7, 4096, MaxRetained, MaxRetained + 1, MaxRetained * 2} {
+		text := make([]byte, n)
+		for i := range text {
+			text[i] = sample[i%len(sample)]
+		}
+		tok.Encode(text)
+		if r := tok.Retained(); r > MaxRetained {
+			t.Fatalf("after %d bytes the tokenizer retains %d elements, cap is %d", n, r, MaxRetained)
+		}
+	}
+}
