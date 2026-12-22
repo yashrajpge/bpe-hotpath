@@ -194,9 +194,12 @@ distribution; a table trained on source code would compress differently.
   byte is already a token".
 - Single-threaded. The latency numbers are one goroutine with no contention; GC
   pressure under many concurrent requests is not measured here.
-- `Tokenizer` grows its buffers to the input length and never shrinks them, so a
-  single very large input sets the memory a tokenizer holds for the rest of its
-  life.
+- `Tokenizer` keeps its working buffers up to `bpe.MaxRetained` (64 KiB of
+  input) and encodes anything longer through a scratch buffer it then drops, so
+  a pooled tokenizer's floor is bounded by the cap rather than by the largest
+  document it ever saw. The cap does not make a huge input cheap: a 1 MB request
+  still allocates about 85 MB while it runs, mostly the candidate heap. See
+  `docs/tokenization.md`.
 - The benchmark is a throughput measurement on one machine, not a latency
   percentile study.
 
