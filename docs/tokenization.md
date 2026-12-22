@@ -60,3 +60,35 @@ became a larger share of a shorter job.
 
 `data/merges.txt` was regenerated. A fresh train on the committed corpus
 reproduces it byte for byte, which CI checks.
+
+## What a tokenizer holds between calls
+
+`Tokenizer` reuses five working slices: the symbol ids, the linked-list links,
+the dead-node flags, the candidate heap and the output. They used to grow to the
+length of the largest input and stay there, so one 1 MB document raised the
+memory floor of every tokenizer that handled it for the rest of the process.
+
+They are now capped at `MaxRetained` = 64 KiB of input. A longer input goes
+through a scratch buffer that the call drops, and the result of that call owns
+its own array rather than aliasing the tokenizer. Measured with a fresh
+tokenizer per row, on the committed corpus:
+
+| input | allocated during the call | retained afterwards |
+| --- | --- | --- |
+| 4 KiB | 0.26 MB | 4,096 elements |
+| 64 KiB | 5.1 MB | 65,536 elements |
+| 1 MiB | 85.7 MB | 0 |
+
+A tokenizer that encodes 2 KiB, then 1 MiB, then 2 KiB again retains 65,536
+elements, not 1,048,576: the cap is what it keeps, not what it can do.
+
+The allocation column is the honest part of this. Capping retention does not
+make a 1 MB request cheap, because the candidate heap grows with the number of
+positions that have a legal merge, which for a 1 MB document is most of them.
+Trimming that needs a different encoder shape (bounded lookahead, or chunking the
+input at word boundaries and merging across the seams), and it is not done here.
+The cap only means a server's memory floor is predictable, and that a single
+oversized request is garbage collected instead of becoming permanent.
+
+`Tokenizer.Retained` reports the current capacity so a pool can log it, and the
+`latency` command prints it next to the largest request in the run.
