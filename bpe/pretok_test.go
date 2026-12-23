@@ -1,6 +1,7 @@
 package bpe
 
 import (
+	"bytes"
 	"os"
 	"strings"
 	"testing"
@@ -105,5 +106,38 @@ func TestTrainingSeesSpacesAndSplitsWordsFromTheirLeadingSpace(t *testing.T) {
 	spaced := v.EncodeHeap([]byte(" the"))
 	if equal(plain, spaced) {
 		t.Fatalf("\"the\" and \" the\" encode identically (%v), so the split bought nothing", plain)
+	}
+}
+
+func TestPieceEndWalksTheSamePiecesAsSplit(t *testing.T) {
+	text, err := os.ReadFile("../data/corpus.txt")
+	if err != nil {
+		t.Skipf("no corpus: %v", err)
+	}
+	inputs := [][]byte{text, []byte(""), []byte("a"), []byte("  "), []byte("a  b\n\tc"), []byte("café 東京 🌧"), {0xff, 0xfe, 'a'}, []byte("trailing   ")}
+	for _, input := range inputs {
+		pieces := Split(input)
+		var joined []byte
+		var walked [][]byte
+		for i := 0; i < len(input); {
+			j := pieceEnd(input, i)
+			if j <= i {
+				t.Fatalf("pieceEnd made no progress at %d in %q", i, input)
+			}
+			walked = append(walked, input[i:j])
+			joined = append(joined, input[i:j]...)
+			i = j
+		}
+		if len(walked) != len(pieces) {
+			t.Fatalf("walked %d pieces, Split returned %d for %q", len(walked), len(pieces), input)
+		}
+		for k := range walked {
+			if !bytes.Equal(walked[k], pieces[k]) {
+				t.Fatalf("piece %d differs: walked %q, Split %q", k, walked[k], pieces[k])
+			}
+		}
+		if !bytes.Equal(joined, input) {
+			t.Fatalf("pieces do not concatenate back to the input for %q", input)
+		}
 	}
 }
