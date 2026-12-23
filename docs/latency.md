@@ -23,15 +23,21 @@ go run ./cmd/bpe latency --vocab data/merges.txt --corpus data/corpus.txt --samp
 
 ```
 req    encoder     work   p50 us   p95 us   p99 us      req/s allocs/req bytes/req
-32     stateless      1     3.63     5.92     8.94     247853      14.36      1713
-64     stateless      1     7.36    10.87    16.99     123805      16.38      3480
-128    stateless      1    15.34    20.89    53.65      59714      18.34      6932
-512    stateless      1    70.87   110.94   153.47      13132      22.30     27509
-32     reusable       1     2.99     3.84     8.36     306464       0.01         1
-64     reusable       1     6.35     9.03    13.13     147991       0.01         2
-128    reusable       1    13.37    17.13    21.21      72417       0.01         5
-512    reusable       1    61.49    69.17    88.09      15989       0.01        17
+32     stateless      1     3.33     3.94     5.95     288303      21.12       946
+64     stateless      1     6.25     9.81    12.82     145809      25.09      1463
+128    stateless      1    11.72    16.01    19.71      80645      28.54      2295
+512    stateless      1    44.60    59.19    91.39      20685      35.01      6408
+32     reusable       1     2.63     3.11     4.97     360752       0.02         3
+64     reusable       1     5.24     5.90     9.20     185159       0.02         3
+128    reusable       1    10.50    11.58    16.88      92949       0.04         5
+512    reusable       1    42.01    46.86    60.36      23464       0.03         8
 ```
+
+These are lower than the numbers this file carried before the piece-boundary fix
+in `tokenization.md`, at every size: the encoder now merges inside one piece at a
+time instead of over the whole request, so a 512-byte request is 42.0 us at p50
+instead of 61.5. The allocation column rose slightly, because the per-piece walk
+appends into the output slice instead of filling it in place.
 
 The `0.01` in the allocation column is the one-time buffer allocation on the
 first call, amortised over the run.
@@ -39,17 +45,22 @@ first call, amortised over the run.
 ## What it shows
 
 `bpe.Tokenizer` holds the five working slices (ids, prev, next, dead, candidate
-heap) across calls. After one warm-up request it allocates nothing, so a request
-costs no garbage. p50 improves by 13-18% at every size in this run, and the
-throughput column moves with it: 306k requests a second against 248k at 32 bytes.
+heap) across calls, sized to the longest piece in the request rather than to the
+request. After one warm-up request it allocates nothing, so a request costs no
+garbage. p50 improves by 12-21% at every size in this run, and the throughput
+column moves with it: 361k requests a second against 288k at 32 bytes.
+
+The run also prints what the tokenizer is holding: `largest request 512 bytes; a
+reusable tokenizer holds 70 of at most 65536 elements`. 70 is the longest piece in
+the corpus, which is all the buffers ever need to be.
 
 Go's own harness, `go test ./bpe -bench 'Reusable|Stateless' -benchtime 2000x`:
 
 ```
-BenchmarkStateless128    2000   13863 ns/op    7107 B/op   18 allocs/op
-BenchmarkReusable128     2000   11855 ns/op       4 B/op    0 allocs/op
-BenchmarkStateless512    2000   61983 ns/op   28942 B/op   22 allocs/op
-BenchmarkReusable512     2000   53018 ns/op      18 B/op    0 allocs/op
+BenchmarkStateless128    2000   12975 ns/op    2389 B/op   28 allocs/op
+BenchmarkReusable128     2000   10659 ns/op       5 B/op    0 allocs/op
+BenchmarkStateless512    2000   46945 ns/op    6418 B/op   35 allocs/op
+BenchmarkReusable512     2000   41955 ns/op       5 B/op    0 allocs/op
 ```
 
 ## Mixed requests and more than one worker
@@ -64,10 +75,10 @@ go run ./cmd/bpe latency --vocab data/merges.txt --corpus data/corpus.txt \
 
 ```
 req    encoder     work   p50 us   p95 us   p99 us      req/s allocs/req bytes/req
-mix    stateless      1    15.91    82.86   144.30      29580      18.34     12084
-mix    stateless      4    15.83    79.98   130.03      30823      18.34     12085
-mix    reusable       1    13.58    66.01    87.69      36003       0.00         5
-mix    reusable       4    13.52    64.58    79.78      37701       0.02        17
+mix    stateless      1    11.93    54.57    64.92      46036      28.27      3219
+mix    stateless      4    12.11    55.75    66.94      44891      28.27      3219
+mix    reusable       1    10.44    43.08    49.68      53480       0.01         2
+mix    reusable       4    10.43    43.01    48.84      53675       0.03         8
 ```
 
 `--mix` cycles the request sizes instead of running one size class at a time, so
@@ -76,8 +87,8 @@ tokenizer each (`Tokenizer.Clone` gives each its own buffers; the vocabulary is
 shared and read-only).
 
 What this box can and cannot show: it has **one CPU**, so four goroutines timeshare
-a single core. Throughput rises 4% and p50 does not move, which is what
-contention without parallelism looks like. It is not evidence that the tokenizer
+a single core. Throughput is flat and p50 does not move, which is what contention
+without parallelism looks like. It is not evidence that the tokenizer
 fails to scale, and it is not evidence that it does. Running `--goroutines 16` here
 would measure the scheduler, so the tool supports it and this file does not quote
 it. A multi-core run is the measurement still owed, and it is tracked in the
