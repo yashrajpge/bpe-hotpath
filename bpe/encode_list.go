@@ -8,6 +8,10 @@ package bpe
 // for the lowest-ranked pair every round. It exists to separate the cost of
 // splicing from the cost of finding the pair, which is what EncodeHeap fixes.
 func (v *Vocab) EncodeList(text []byte) []int {
+	return encodePieces(text, v.encodeListPiece)
+}
+
+func (v *Vocab) encodeListPiece(text []byte) []int {
 	n := len(text)
 	if n == 0 {
 		return nil
