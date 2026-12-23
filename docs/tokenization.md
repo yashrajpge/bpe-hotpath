@@ -48,10 +48,14 @@ Same corpus, same 400 merges, retrained after the change:
 
 | | before | after |
 | --- | --- | --- |
-| tokens per corpus pass | 209,868 | 160,613 |
-| bytes per token | 1.89 | 2.52 |
-| heap encoder, ms per pass | 47.4 | 40.0 |
-| naive encoder, ms per pass | 237.6 | 232.8 |
+| tokens per corpus pass | 209,868 | 160,730 |
+| bytes per token | 1.89 | 2.47 |
+| heap encoder, ms per pass | 47.4 | 42.6 |
+| naive encoder, ms per pass | 237.6 | 46.4 |
+
+The naive encoder's number changed because of the piece-boundary fix described
+below, not because of the splitter: it now only ever merges inside a piece of at
+most 70 bytes.
 
 23% fewer tokens for the same bytes. The encoder also has less to do, because
 more of the answer is already in the merge table, and the gap between the heap
@@ -92,3 +96,27 @@ oversized request is garbage collected instead of becoming permanent.
 
 `Tokenizer.Retained` reports the current capacity so a pool can log it, and the
 `latency` command prints it next to the largest request in the run.
+
+## The boundary the encoder ignored
+
+The splitter's contract says the pieces are what the trainer counts and what the
+encoder is expected to see. The trainer kept it: it counts pairs inside a piece,
+so every merge in the table is a statement about one piece. The encoders did not.
+They ran the merge loop over the whole text, so wherever the table happened to
+contain a pair that spans two pieces, that pair merged.
+
+Over the corpus that was 481 merges, 0.3% of the output: 164,018 tokens with
+boundary-crossing merges against 164,499 with merges confined to pieces. Small,
+but it is the difference between a tokenizer whose output for a word depends only
+on the word and one whose output depends on the word before it.
+
+All three encoders now walk the text with `pieceEnd`, the single implementation
+of the splitter's rules that `Split` also uses, and merge inside one piece at a
+time. The tests check that the encoders agree with a per-piece concatenation over
+the whole corpus, and that the pieces `Split` returns still concatenate back to
+the input byte for byte.
+
+The working buffers followed: `Tokenizer` sizes them to the longest piece it sees,
+not to the longest input. A 1 MiB document leaves it holding 70 elements on this
+corpus, and `MaxRetained` now only binds on a piece that is not a word, such as a
+megabyte of one letter or a base64 blob with no punctuation in it.
