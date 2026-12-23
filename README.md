@@ -14,21 +14,22 @@ before timing anything.
 
 `go run ./cmd/bpe bench --vocab data/merges.txt --corpus data/corpus.txt --repeat 3`
 
-Corpus: 397,275 bytes over 6,354 lines, 400 merges, 160,613 tokens per pass
-(2.52 bytes per token).
+Corpus: 397,275 bytes over 6,354 lines, 400 merges, 160,730 tokens per pass
+(2.47 bytes per token).
 
 | encoder | wall ms/pass | MB/s | Mtok/s | alloc MB/pass |
 | --- | --- | --- | --- | --- |
-| naive (rescan a slice) | 232.8 | 1.7 | 0.690 | 78.9 |
-| list (linked list, full rescan per merge) | 216.0 | 1.8 | 0.743 | 9.9 |
-| heap (linked list plus a min-heap of pairs) | **40.0** | **9.9** | **4.018** | 23.3 |
+| naive (rescan a slice) | 46.4 | 8.6 | 3.46 | 16.2 |
+| list (linked list, full rescan per merge) | 42.3 | 9.4 | 3.80 | 11.4 |
+| heap (linked list plus a min-heap of pairs) | 42.6 | 9.3 | 3.78 | 9.1 |
 
-The heap version is 5.8x the naive one and 5.4x the linked-list one on this
-corpus. The interesting part is where the speed comes from. Splicing a merge
-into a linked list removes only 8% of the time, because the cost is in choosing
-which pair to merge next, not in doing the merge. Replacing the rescan with a
-heap is what buys the 3.9x; the allocation column is the price, since the heap
-keeps one entry per candidate pair instead of reusing one array.
+The three encoders are within 10% of each other, which is not what this table
+said before the piece-boundary fix below. When merges were allowed to run across
+whole lines, a line was one long merge sequence and the heap's advantage was
+real: 40.0 ms against 232.8 for the naive rescan. Confine the merges to the
+pieces the trainer counted, and the longest sequence an encoder ever sees is 70
+bytes, so the cheap algorithm is nearly as fast as the clever one. The heap still
+allocates least.
 
 Measured on one shared cloud box (Xeon 8375C, Go 1.26.6, linux/amd64). Absolute
 numbers move between machines; the ratio between the three encoders is the
@@ -47,16 +48,40 @@ rules exactly. The measured effect on the same corpus and the same 400 merges:
 
 | | before (whitespace words) | after (split pieces) |
 | --- | --- | --- |
-| tokens per corpus pass | 209,868 | **160,613** |
-| bytes per token | 1.89 | **2.52** |
-| heap encoder, ms per pass | 47.4 | **40.0** |
-| naive encoder, ms per pass | 237.6 | 232.8 |
+| tokens per corpus pass | 209,868 | **160,730** |
+| bytes per token | 1.89 | **2.47** |
+| heap encoder, ms per pass | 47.4 | **42.6** |
+| naive encoder, ms per pass | 237.6 | 46.4 |
 
 23% fewer tokens for the same bytes: the model that consumes these ids sees a
 shorter sequence for the same text, and the encoder does less merging work
-because more of the answer is already in the table. Both encoders got faster, and
-the gap between them widened, because the per-merge bookkeeping is a larger share
-of a shorter job.
+because more of the answer is already in the table.
+
+The splitter's first measurement was 160,613 tokens. That encoder merged across
+piece boundaries, which the trainer never counted, and the next section is the
+481-token correction.
+
+## Merges that crossed a piece boundary
+
+Training counts pairs inside one piece, so a merge is a statement about what
+happens inside a word, a number or a punctuation run. The encoders did not
+respect that: they merged over the whole text, so a pair could merge across the
+boundary between two pieces if the table happened to contain it. The tokenizer's
+output then depended on the neighbours of a piece, which is the one property a
+piece-based tokenizer is supposed to have.
+
+Encoding the whole 405,315-byte corpus produced 164,018 tokens that way and
+164,499 when each piece is merged on its own: 481 merges, 0.3% of the output,
+were crossing a boundary that training never modelled. The encoders now walk the
+splitter and merge inside one piece at a time, so the two agree, and the boundary
+rule is enforced in one place (`pieceEnd`) that `Split`, the trainer and all
+three encoders share.
+
+Two things fell out of it. The naive rescan encoder went from 232.8 ms per pass to
+46.4, because it now only ever runs over a piece of at most 70 bytes. And the
+working buffers a tokenizer holds are sized to its longest piece rather than to
+its longest document: a 1 MiB input now leaves a tokenizer holding 70 elements,
+where before it held a megabyte of them.
 
 ## Latency per request
 
