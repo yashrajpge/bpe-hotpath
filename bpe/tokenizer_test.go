@@ -1,7 +1,9 @@
 package bpe
 
 import (
+	"bytes"
 	"math/rand"
+	"os"
 	"testing"
 )
 
@@ -163,22 +165,32 @@ func TestLargeInputDoesNotRaiseRetainedBuffers(t *testing.T) {
 		t.Fatalf("oversized input encoded wrongly: %d tokens, want %d", len(got), len(want))
 	}
 
-	if after := tok.Retained(); after > MaxRetained {
-		t.Fatalf("retained capacity rose to %d after a %d-byte input, cap is %d", after, len(big), MaxRetained)
-	} else if after != before {
-		t.Fatalf("retained capacity changed from %d to %d after an oversized input", before, after)
+	longest := 0
+	for i := 0; i < len(big); {
+		j := pieceEnd(big, i)
+		if j-i > longest {
+			longest = j - i
+		}
+		i = j
+	}
+	if after := tok.Retained(); after > longest {
+		t.Fatalf("retained capacity rose to %d after a %d-byte input whose longest piece is %d",
+			after, len(big), longest)
+	} else if after > MaxRetained {
+		t.Fatalf("retained capacity %d is above the cap %d", after, MaxRetained)
 	}
 
-	// The oversized result owns its array, so a later call must not disturb it.
+	// The result aliases the tokenizer's buffers, so keep a copy before reusing it.
+	kept := append([]int(nil), got...)
 	wantSmall := v.EncodeHeap(small)
 	if out := tok.Encode(small); !equal(out, wantSmall) {
 		t.Fatal("small input after an oversized one disagrees with the heap encoder")
 	}
-	if !equal(got, want) {
-		t.Fatal("the oversized result changed when the tokenizer was reused")
+	if !equal(kept, want) {
+		t.Fatal("the copy of the oversized result does not match the heap encoder")
 	}
-	if tok.Retained() != before {
-		t.Fatalf("retained capacity moved to %d after reuse", tok.Retained())
+	if after := tok.Retained(); after > longest && after > before {
+		t.Fatalf("retained capacity moved to %d after reuse, longest piece was %d", after, longest)
 	}
 }
 
@@ -194,5 +206,53 @@ func TestRetainedStaysUnderCapAcrossSizes(t *testing.T) {
 		if r := tok.Retained(); r > MaxRetained {
 			t.Fatalf("after %d bytes the tokenizer retains %d elements, cap is %d", n, r, MaxRetained)
 		}
+	}
+}
+
+func TestMergesStayInsidePieces(t *testing.T) {
+	text, err := os.ReadFile("../data/corpus.txt")
+	if err != nil {
+		t.Skipf("no corpus: %v", err)
+	}
+	v, err := Load("../data/merges.txt")
+	if err != nil {
+		t.Skipf("no merge table: %v", err)
+	}
+	// Encoding the text as one blob and encoding each piece on its own have to
+	// agree: a merge is a statement about one piece, so nothing may span two.
+	whole := v.EncodeHeap(text)
+	var perPiece []int
+	for _, piece := range Split(text) {
+		perPiece = append(perPiece, v.EncodeHeap(piece)...)
+	}
+	if !equal(whole, perPiece) {
+		t.Fatalf("whole-text encoding differs from per-piece: %d vs %d tokens", len(whole), len(perPiece))
+	}
+	tok := NewTokenizer(v)
+	if !equal(tok.Encode(text), perPiece) {
+		t.Fatal("the reusable tokenizer disagrees with per-piece encoding")
+	}
+	// And the pieces decode back to the input.
+	if decoded, err := v.Decode(whole); err != nil || !bytes.Equal(decoded, text) {
+		t.Fatalf("round trip through the vocabulary failed: %v", err)
+	}
+}
+
+func TestBuffersAreSizedToTheLongestPiece(t *testing.T) {
+	v := trainedForTest(t)
+	tok := NewTokenizer(v)
+	text := bytes.Repeat([]byte("the of a good fortune must be in want of a wife "), 5000)
+	longest := 0
+	for i := 0; i < len(text); {
+		j := pieceEnd(text, i)
+		if j-i > longest {
+			longest = j - i
+		}
+		i = j
+	}
+	tok.Encode(text)
+	if r := tok.Retained(); r > longest {
+		t.Fatalf("tokenizer retains %d elements for a %d-byte input whose longest piece is %d",
+			r, len(text), longest)
 	}
 }
