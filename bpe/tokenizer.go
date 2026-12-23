@@ -78,12 +78,13 @@ func (h *itemHeap) pop() item {
 // allocating five slices per call. The buffers only grow, and a pass resets the
 // dead flags rather than reallocating them.
 type buffers struct {
-	ids  []int
-	prev []int
-	next []int
-	dead []bool
-	work itemHeap
-	out  []int
+	ids   []int
+	prev  []int
+	next  []int
+	dead  []bool
+	work  itemHeap
+	piece []int
+	out   []int
 }
 
 // reset sizes the buffers for an input of n bytes, keeping the capacity.
@@ -104,14 +105,18 @@ func (b *buffers) reset(n int) {
 	}
 }
 
-// encodeInto applies merges to text using the caller's buffers and returns the
-// token ids in b.out. The returned slice is owned by the buffers: the next call
-// overwrites it.
-func (v *Vocab) encodeInto(b *buffers, text []byte) []int {
+// encodePieceInto applies merges to one piece using the caller's buffers and
+// returns the token ids in b.piece. The returned slice is owned by the buffers:
+// the next piece overwrites it.
+//
+// It is one piece, not a whole document: the buffers are sized to the piece, so
+// the working memory of a request is set by its longest piece rather than by its
+// length, and no merge can span a piece boundary.
+func (v *Vocab) encodePieceInto(b *buffers, text []byte) []int {
 	n := len(text)
 	if n == 0 {
-		b.out = b.out[:0]
-		return b.out
+		b.piece = b.piece[:0]
+		return b.piece
 	}
 	b.reset(n)
 	ids := b.ids
@@ -167,22 +172,43 @@ func (v *Vocab) encodeInto(b *buffers, text []byte) []int {
 	}
 	b.work = h
 
-	b.out = b.out[:0]
+	b.piece = b.piece[:0]
 	for i := 0; i < n && i >= 0; i = next[i] {
-		b.out = append(b.out, ids[i])
+		b.piece = append(b.piece, ids[i])
+	}
+	return b.piece
+}
+
+// encodeText applies merges piece by piece and concatenates the result into
+// b.out, so the working buffers never see more than one piece at a time.
+//
+// A piece longer than MaxRetained (a megabyte of one letter is a single piece)
+// is encoded through a scratch buffer that the call drops, which keeps the
+// retention bound the same as it was before the buffers became per-piece.
+func (v *Vocab) encodeText(b *buffers, text []byte) []int {
+	b.out = b.out[:0]
+	for i := 0; i < len(text); {
+		j := pieceEnd(text, i)
+		piece := text[i:j]
+		if len(piece) > MaxRetained {
+			var scratch buffers
+			b.out = append(b.out, v.encodePieceInto(&scratch, piece)...)
+		} else {
+			b.out = append(b.out, v.encodePieceInto(b, piece)...)
+		}
+		i = j
 	}
 	return b.out
 }
 
-// MaxRetained is the largest input, in bytes, whose working buffers a
-// Tokenizer keeps between calls. A longer input is encoded through a scratch
-// buffer that is dropped when the call returns, so one large document cannot
-// raise the memory a pooled tokenizer holds for the rest of its life.
+// MaxRetained is the largest piece, in bytes, whose working buffers a
+// Tokenizer keeps between calls. A longer piece is encoded through a scratch
+// buffer that is dropped when the call returns, so one large input cannot raise
+// the memory a pooled tokenizer holds for the rest of its life.
 //
-// 64 KiB of input needs about 1.3 MB of scratch (an int and a bool per byte
-// plus the heap), which is the size of a large document rather than of a
-// pathological one. Raise it if the serving mix is long documents; lower it if a
-// thousand tokenizers are alive at once.
+// Buffers are sized per piece, so in practice this only binds on a piece that is
+// not a word: a megabyte of one letter is a single piece, and so is a base64
+// blob with no punctuation in it. The corpus's longest piece is 70 bytes.
 const MaxRetained = 64 << 10
 
 // Tokenizer applies merges using buffers it owns and reuses across calls.
@@ -219,19 +245,14 @@ func (t *Tokenizer) Vocab() *Vocab {
 
 // Encode returns the token ids for text, reusing the tokenizer's buffers.
 //
-// For an input of at most MaxRetained bytes the result is only valid until the
-// next call on the same tokenizer. A longer input is encoded through a scratch
-// buffer and the result owns its own array, so it stays valid, but it costs an
-// allocation and the tokenizer keeps nothing afterwards.
+// The result is only valid until the next call on the same tokenizer. The
+// buffers are sized to the longest piece in the input, not to the input, so a
+// long document costs the tokenizer no more than its longest word.
 func (t *Tokenizer) Encode(text []byte) []int {
 	if t == nil || t.vocab == nil {
 		return nil
 	}
-	if len(text) > MaxRetained {
-		var scratch buffers
-		return t.vocab.encodeInto(&scratch, text)
-	}
-	return t.vocab.encodeInto(&t.buf, text)
+	return t.vocab.encodeText(&t.buf, text)
 }
 
 // Retained reports the capacity, in elements, of each working buffer the
