@@ -3,11 +3,16 @@ package bpe
 // EncodeNaive applies merges by rescanning a plain slice of ids.
 //
 // Every round finds the lowest-ranked pair anywhere in the slice, merges all of
-// its non-overlapping occurrences, and starts again. It is the definition of
+// its non-overlapping occurrences, and starts again, within one piece: the
+// splitter's pieces are the units training counted, so no merge crosses one. It is the definition of
 // the algorithm and the reference the other two encoders are checked against,
 // not a thing to run on long inputs: each round is a full scan and there can be
 // one round per merge.
 func (v *Vocab) EncodeNaive(text []byte) []int {
+	return encodePieces(text, v.encodeNaivePiece)
+}
+
+func (v *Vocab) encodeNaivePiece(text []byte) []int {
 	ids := byteIDs(text)
 	for len(ids) > 1 {
 		bestRank := -1
